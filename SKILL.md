@@ -1,0 +1,81 @@
+---
+name: foliotrans-pdf
+description: >-
+  Translate PDF documents while preserving layout, alignment, fonts, colors, and
+  embedded images or scanned charts (via RapidOCR), with optional bilingual
+  side-by-side PDF and DOCX comparison exports. Use when the user asks to
+  translate a PDF (especially academic papers, medical/clinical literature,
+  slides, or scanned/mixed PDFs) without requiring external LLM API keys.
+---
+
+# FolioTrans PDF (`foliotrans-pdf`)
+
+Layout-preserving, two-phase PDF translation powered by PyMuPDF and optional RapidOCR.
+You (the AI agent) perform the translation directly—no external API keys, rate limits, or web servers are needed.
+
+## Workflow
+
+### Step 1: Extract text blocks & OCR regions
+
+Run `extract.py` from this skill's `scripts/` directory:
+
+```bash
+python "{skill_dir}/scripts/extract.py" "<input.pdf>" --out-dir "<work_dir>" --chunk-pages 15
+```
+
+- Add `--no-ocr` to skip RapidOCR image/scan recognition (faster for pure text PDFs).
+- Output in `<work_dir>`:
+  - `manifest.json`: Document metadata, page types (`text`, `scan`, `mixed`, `empty`), and block geometry.
+  - `chunks/chunk_001.json`, `chunk_002.json`, ...: Translatable items grouped by page range so large PDFs do not overflow context.
+
+Each chunk file has the shape:
+```json
+{
+  "chunk_index": 1,
+  "page_range": [1, 15],
+  "native": [{"id": 0, "page": 1, "text": "..."}],
+  "ocr": [{"id": 0, "page": 1, "text": "..."}]
+}
+```
+
+### Step 2: Load rules & translate chunks
+
+Read only the reference files needed for the document:
+- Always read [references/translation_rules.md](./references/translation_rules.md).
+- For academic papers, textbooks, or reports: also read [references/academic_rules.md](./references/academic_rules.md).
+- For medical, clinical, or rehabilitation literature: also read [references/medical_terms.md](./references/medical_terms.md).
+
+For each `chunks/chunk_NNN.json`, translate every item in `native` and `ocr` into the target language while preserving exact integer IDs, and write `<work_dir>/translated/chunk_NNN.json`:
+
+```json
+{
+  "native": {
+    "0": "譯文內容..."
+  },
+  "ocr": {
+    "0": "圖表標籤譯文..."
+  }
+}
+```
+
+- Keep translations concise and proportionate to the original text length so they fit neatly inside the original bounding boxes.
+- For large PDFs with many chunks, translate sequentially by chunk or fan out chunks to subagents.
+
+### Step 3: Render translated PDF (& optional bilingual exports)
+
+```bash
+python "{skill_dir}/scripts/render.py" "<input.pdf>" "<work_dir>/manifest.json" "<work_dir>/translated" "<output.pdf>" --lang zh-TW --font-style mingti
+```
+
+Optional flags:
+- `--lang`: `zh-TW` (default), `zh-CN`, `en`, `ja`, `ko`, `es`, `fr`, `de`
+- `--font-style`: `mingti` (serif, default for CJK), `heiti` (sans-serif), `kaiu`
+- `--bilingual "<bilingual_output.pdf>"`: Export a side-by-side 2-up original/translated comparison PDF.
+- `--docx "<comparison.docx>"`: Export a 3-column (page, source, target) Word comparison table.
+
+### Step 4: Verify output
+
+Confirm `render.py` exits with code `0` and check the printed summary:
+- `total_pages` matches the input PDF.
+- `translated_blocks` and `ocr_blocks_translated` are non-zero for non-empty documents.
+- Open or spot-check `<output.pdf>` if the user asks for visual verification.

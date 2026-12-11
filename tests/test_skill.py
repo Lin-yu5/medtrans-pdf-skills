@@ -34,7 +34,8 @@ from engine import (
     ocr_page_image_regions,
     render_translated_pdf,
 )
-from render import _normalize_id_map
+from extract import build_chunks
+from render import _normalize_id_map, load_translations
 
 
 def test_unit_helpers():
@@ -893,7 +894,7 @@ def test_cli_round_trip():
         assert os.path.isfile(os.path.join(chunks_dir, "chunk_001.json"))
         assert os.path.isfile(os.path.join(chunks_dir, "chunk_002.json"))
 
-        # Step 2: Simulate agent translation of each chunk
+        # Step 2: Simulate agent translation of each compact dict chunk
         os.makedirs(trans_dir, exist_ok=True)
         mock_map = {
             "Clinical Study Report": "臨床研究報告",
@@ -901,14 +902,18 @@ def test_cli_round_trip():
             "Conclusion and Future Work": "結論與未來展望",
         }
         for fname in sorted(os.listdir(chunks_dir)):
-            with open(os.path.join(chunks_dir, fname), "r", encoding="utf-8") as f:
-                chunk = json.load(f)
+            cpath = os.path.join(chunks_dir, fname)
+            with open(cpath, "r", encoding="utf-8") as f:
+                raw_chunk_str = f.read()
+            assert "\n  " not in raw_chunk_str, f"Expected compact JSON without 2-space indent: {raw_chunk_str}"
+            chunk = json.loads(raw_chunk_str)
+            assert isinstance(chunk["native"], dict) and isinstance(chunk["ocr"], dict)
             translated_chunk = {
-                "native": {str(item["id"]): mock_map.get(item["text"], item["text"]) for item in chunk["native"]},
-                "ocr": {str(item["id"]): mock_map.get(item["text"], item["text"]) for item in chunk["ocr"]},
+                "native": {gid: mock_map.get(txt, txt) for gid, txt in chunk["native"].items()},
+                "ocr": {gid: mock_map.get(txt, txt) for gid, txt in chunk["ocr"].items()},
             }
             with open(os.path.join(trans_dir, fname), "w", encoding="utf-8") as f:
-                json.dump(translated_chunk, f, ensure_ascii=False, indent=2)
+                json.dump(translated_chunk, f, ensure_ascii=False, separators=(",", ":"))
 
         # Step 3: Render PDF + bilingual PDF + DOCX
         render_cmd = [
@@ -949,6 +954,187 @@ def test_cli_round_trip():
             assert "Clinical Study Report" in doc_xml
 
 
+def test_dedup_native_and_ocr_across_pages():
+    """Verify duplicate native and OCR strings are emitted once in chunks and rendered on all occurrences."""
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "dedup_in.pdf")
+        work_dir = os.path.join(tmp, "work_dedup")
+        out_pdf = os.path.join(tmp, "dedup_out.pdf")
+
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((50, 50), "OT Lecture Header", fontsize=14)
+        p1.insert_text((50, 100), "Unique Page One Content", fontsize=12)
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_text((50, 50), "OT Lecture Header", fontsize=14)
+        p2.insert_text((50, 100), "Unique Page Two Content", fontsize=12)
+        doc.save(in_pdf)
+        doc.close()
+
+        res_ext = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(SCRIPTS_DIR, "extract.py"),
+                in_pdf,
+                "--out-dir", work_dir,
+                "--chunk-pages", "1",
+                "--no-ocr",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "dedup: 1" in res_ext.stdout, f"Expected dedup count in stdout: {res_ext.stdout}"
+
+        with open(os.path.join(work_dir, "manifest.json"), "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+
+        # Inject 2 duplicate OCR regions across page 1 and page 2 to verify dedup_ocr as well
+        manifest["ocr_regions"] = [
+            {"global_id": 0, "page_idx": 0, "bbox": [60.0, 220.0, 150.0, 238.0], "text": "Normal nerve"},
+            {"global_id": 1, "page_idx": 1, "bbox": [60.0, 220.0, 150.0, 238.0], "text": "Normal nerve"},
+        ]
+        chunks = build_chunks(manifest, chunk_pages=1, target_lang="zh-TW")
+        assert len(manifest["dedup_native"]) == 1
+        assert manifest["dedup_ocr"] == {"1": 0}
+
+        all_emitted_native = [txt for c in chunks for txt in c["native"].values()]
+        all_emitted_ocr = [txt for c in chunks for txt in c["ocr"].values()]
+        assert all_emitted_native.count("OT Lecture Header") == 1
+        assert all_emitted_ocr == ["Normal nerve"]
+
+        # Translate ONLY the emitted IDs
+        t_map = {
+            "OT Lecture Header": "職能治療講義標題",
+            "Unique Page One Content": "第一頁獨立內容",
+            "Unique Page Two Content": "第二頁獨立內容",
+            "Normal nerve": "正常神經",
+        }
+        nat_trans = {int(k): t_map[v] for c in chunks for k, v in c["native"].items()}
+        ocr_trans = {int(k): t_map[v] for c in chunks for k, v in c["ocr"].items()}
+        assert len(nat_trans) == 3 and len(ocr_trans) == 1
+
+        res_render = render_translated_pdf(
+            input_path=in_pdf,
+            output_path=out_pdf,
+            manifest=manifest,
+            native_translations=nat_trans,
+            ocr_translations=ocr_trans,
+            target_lang_code="zh-TW",
+            font_style="heiti",
+        )
+        assert res_render["translated_blocks"] == 4
+        assert res_render["ocr_blocks_translated"] == 2
+
+        d_out = pymupdf.open(out_pdf)
+        p1_txt = d_out[0].get_text()
+        p2_txt = d_out[1].get_text()
+        d_out.close()
+        assert "職能治療講義標題" in p1_txt and "職能治療講義標題" in p2_txt
+        assert "正常神經" in p1_txt and "正常神經" in p2_txt
+        assert "OT Lecture Header" not in p1_txt and "OT Lecture Header" not in p2_txt
+
+
+def test_prefilter_cjk_mojibake_urls_and_references():
+    """Verify pre-filtering skips pure Chinese, broken-CMap mojibake, URLs/DOIs, and References body entries."""
+    base_manifest = {
+        "total_pages": 2,
+        "native_blocks": [
+            {"global_id": 0, "page_idx": 0, "bbox": [50, 40, 260, 60], "font_size": 16.0, "text": "OT Evaluation"},
+            {"global_id": 1, "page_idx": 0, "bbox": [50, 80, 260, 96], "font_size": 12.0, "text": "純繁體中文備註不需重翻"},
+            {"global_id": 2, "page_idx": 0, "bbox": [50, 110, 260, 126], "font_size": 12.0, "text": "䠜䱑庾⇔⻥䑼䒃毒\u3040槯"},
+            {"global_id": 3, "page_idx": 0, "bbox": [50, 140, 320, 156], "font_size": 12.0, "text": "https://example.org/ot-guide.pdf"},
+            {"global_id": 4, "page_idx": 0, "bbox": [50, 170, 320, 186], "font_size": 12.0, "text": "doi: 10.1016/j.apmr.2024.01.005"},
+            {"global_id": 5, "page_idx": 0, "bbox": [50, 200, 260, 216], "font_size": 12.0, "text": "作業療法のリハビリ"},
+            {"global_id": 6, "page_idx": 0, "bbox": [50, 260, 200, 284], "font_size": 18.0, "text": "References"},
+            {"global_id": 7, "page_idx": 0, "bbox": [50, 300, 500, 330], "font_size": 11.0, "text": "1. Forwell, S. J. (2020). Neurodegenerative diseases. Lippincott."},
+            {"global_id": 8, "page_idx": 1, "bbox": [50, 60, 500, 90], "font_size": 11.0, "text": "2. Schultz-Krohn, W. (2024). Occupational therapy (9th ed.). Elsevier."},
+            {"global_id": 9, "page_idx": 1, "bbox": [50, 140, 240, 164], "font_size": 18.0, "text": "Appendix A"},
+            {"global_id": 10, "page_idx": 1, "bbox": [50, 180, 360, 198], "font_size": 12.0, "text": "Supplementary patient checklist"},
+        ],
+        "ocr_regions": [
+            {"global_id": 0, "page_idx": 0, "bbox": [60, 400, 90, 415], "text": "(A)"},
+            {"global_id": 1, "page_idx": 0, "bbox": [120, 400, 220, 415], "text": "www.who.int"},
+            {"global_id": 2, "page_idx": 0, "bbox": [240, 400, 340, 415], "text": "Motor cortex"},
+        ],
+    }
+
+    m_zh = json.loads(json.dumps(base_manifest))
+    chunks_zh = build_chunks(m_zh, chunk_pages=15, target_lang="zh-TW", include_references=False)
+    assert len(chunks_zh) == 1
+    nat_zh = chunks_zh[0]["native"]
+    ocr_zh = chunks_zh[0]["ocr"]
+    # Kept native: 0 (English), 5 (Japanese Kana), 6 ("References" heading), 9 ("Appendix A"), 10 (post-ref body)
+    assert set(nat_zh.keys()) == {"0", "5", "6", "9", "10"}, f"Unexpected zh-TW native keys: {nat_zh}"
+    # Kept OCR: 2 ("Motor cortex"); "(A)" and "www.who.int" skipped
+    assert set(ocr_zh.keys()) == {"2"}, f"Unexpected zh-TW OCR keys: {ocr_zh}"
+    assert m_zh["filter_stats"]["skipped_references"] == 2
+
+    # With include_references=True, citation entries 7 and 8 are kept
+    m_inc = json.loads(json.dumps(base_manifest))
+    chunks_inc = build_chunks(m_inc, chunk_pages=15, target_lang="zh-TW", include_references=True)
+    assert set(chunks_inc[0]["native"].keys()) == {"0", "5", "6", "7", "8", "9", "10"}
+
+    # With target_lang="en", Chinese block 1 is kept for translation into English, while URLs/DOIs & Refs still skip
+    m_en = json.loads(json.dumps(base_manifest))
+    chunks_en = build_chunks(m_en, chunk_pages=15, target_lang="en", include_references=False)
+    assert "1" in chunks_en[0]["native"]
+    assert "3" not in chunks_en[0]["native"] and "4" not in chunks_en[0]["native"]
+    assert "7" not in chunks_en[0]["native"]
+
+
+def test_legacy_list_format_translations_backwards_compat():
+    """Verify render.py CLI continues to accept legacy list-of-dicts translated JSON alongside dedup manifest."""
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "leg_in.pdf")
+        manifest_path = os.path.join(tmp, "manifest.json")
+        trans_path = os.path.join(tmp, "legacy_translated.json")
+        out_pdf = os.path.join(tmp, "leg_out.pdf")
+
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((50, 80), "Repeated Section Title", fontsize=14)
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_text((50, 80), "Repeated Section Title", fontsize=14)
+        doc.save(in_pdf)
+        doc.close()
+
+        manifest = engine.extract_document_data(in_pdf, enable_ocr=False)
+        build_chunks(manifest, chunk_pages=15, target_lang="zh-TW")
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False)
+
+        legacy_payload = {
+            "native": [{"id": 0, "page": 1, "text": "重複章節標題"}],
+            "ocr": [],
+        }
+        with open(trans_path, "w", encoding="utf-8") as f:
+            json.dump(legacy_payload, f, ensure_ascii=False)
+
+        nat_map, _ = load_translations(trans_path)
+        assert nat_map == {0: "重複章節標題"}
+
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(SCRIPTS_DIR, "render.py"),
+                in_pdf,
+                manifest_path,
+                trans_path,
+                out_pdf,
+                "--lang", "zh-TW",
+                "--font-style", "heiti",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_out = pymupdf.open(out_pdf)
+        assert "重複章節標題" in d_out[0].get_text()
+        assert "重複章節標題" in d_out[1].get_text()
+        d_out.close()
+
+
 if __name__ == "__main__":
     test_unit_helpers()
     test_ocr_page_image_regions_no_rect_mutation()
@@ -967,4 +1153,7 @@ if __name__ == "__main__":
     test_expansion_is_free_tight_placed_rect_and_overflow_order()
     test_normalize_id_map_null_and_whitespace_pairs_filter()
     test_cli_round_trip()
-    print("All medtrans-pdf skill tests passed!")
+    test_dedup_native_and_ocr_across_pages()
+    test_prefilter_cjk_mojibake_urls_and_references()
+    test_legacy_list_format_translations_backwards_compat()
+    print("All 20 medtrans-pdf skill tests passed!")

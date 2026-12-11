@@ -801,6 +801,25 @@ def count_overlaps(placed_rects: dict, tol: float = 1.0) -> list:
     return found
 
 
+def _expand_dedup_map(translations: dict, dedup_map: dict) -> dict:
+    """Copy representative translations to deduplicated IDs without mutating caller input."""
+    expanded = {}
+    for k, v in (translations or {}).items():
+        try:
+            expanded[int(k)] = v
+        except (ValueError, TypeError):
+            expanded[k] = v
+    for dup_k, rep_id in (dedup_map or {}).items():
+        try:
+            dup_int = int(dup_k)
+            rep_int = int(rep_id)
+        except (ValueError, TypeError):
+            continue
+        if dup_int not in expanded and rep_int in expanded:
+            expanded[dup_int] = expanded[rep_int]
+    return expanded
+
+
 def render_translated_pdf(
     input_path: str,
     output_path: str,
@@ -811,6 +830,9 @@ def render_translated_pdf(
     font_style: str = "mingti",
 ) -> dict:
     """Render translated native blocks and OCR overlays onto input_path and save output_path."""
+    native_translations = _expand_dedup_map(native_translations, manifest.get("dedup_native"))
+    ocr_translations = _expand_dedup_map(ocr_translations, manifest.get("dedup_ocr"))
+
     fontname, fontfile = _resolve_font_spec(target_lang_code, font_style)
     font_obj = None
     if fontfile:

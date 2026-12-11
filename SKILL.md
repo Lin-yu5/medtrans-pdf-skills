@@ -21,22 +21,18 @@ You (the AI agent) perform the translation directly—no external API keys, rate
 Run `extract.py` from this skill's `scripts/` directory:
 
 ```bash
-python "{skill_dir}/scripts/extract.py" "<input.pdf>" --out-dir "<work_dir>" --chunk-pages 15
+python "{skill_dir}/scripts/extract.py" "<input.pdf>" --out-dir "<work_dir>" --chunk-pages 15 --lang zh-TW
 ```
 
-- Add `--no-ocr` to skip RapidOCR image/scan recognition (faster for pure text PDFs).
+- `--lang`: Target language (`zh-TW` default, `zh-CN`, `en`, `ja`, `ko`, `es`, `fr`, `de`); pre-filters standalone URLs/DOIs and blocks already in the target CJK script.
+- `--include-references`: Also emit `References` / `Bibliography` citation entries (by default only the section heading is emitted and citation entries stay in original source text).
+- `--no-ocr`: Skip RapidOCR image/scan recognition (faster for pure text PDFs).
 - Output in `<work_dir>`:
-  - `manifest.json`: Document metadata, page types (`text`, `scan`, `mixed`, `empty`), and block geometry.
-  - `chunks/chunk_001.json`, `chunk_002.json`, ...: Translatable items grouped by page range so large PDFs do not overflow context.
+  - `manifest.json`: Document metadata, page types (`text`, `scan`, `mixed`, `empty`), block geometry, and `dedup_native` / `dedup_ocr` mappings for repeated strings.
+  - `chunks/chunk_001.json`, `chunk_002.json`, ...: Compact deduplicated items grouped by page range:
 
-Each chunk file has the shape:
 ```json
-{
-  "chunk_index": 1,
-  "page_range": [1, 15],
-  "native": [{"id": 0, "page": 1, "text": "..."}],
-  "ocr": [{"id": 0, "page": 1, "text": "..."}]
-}
+{"chunk_index":1,"page_range":[1,15],"native":{"0":"..."},"ocr":{"0":"..."}}
 ```
 
 ### Step 2: Load rules & translate chunks
@@ -46,18 +42,13 @@ Read only the reference files needed for the document:
 - For academic papers, textbooks, or reports: also read [references/academic_rules.md](./references/academic_rules.md).
 - For medical, clinical, or rehabilitation literature: also read [references/medical_terms.md](./references/medical_terms.md).
 
-For each `chunks/chunk_NNN.json`, translate every item in `native` and `ocr` into the target language while preserving exact integer IDs, and write `<work_dir>/translated/chunk_NNN.json`:
+For each `chunks/chunk_NNN.json`, translate every `"<id>": "<text>"` entry in `native` and `ocr` into the target language while preserving exact string IDs, and write compact JSON (no indentation bloat) to `<work_dir>/translated/chunk_NNN.json`:
 
 ```json
-{
-  "native": {
-    "0": "譯文內容..."
-  },
-  "ocr": {
-    "0": "圖表標籤譯文..."
-  }
-}
+{"native":{"0":"譯文內容..."},"ocr":{"0":"圖表標籤譯文..."}}
 ```
+
+- Repeated blocks deduplicated in `manifest.json` propagate automatically during rendering.
 
 - Keep translations concise and proportionate to the original text length so they fit neatly inside the original bounding boxes.
 - For large PDFs with many chunks, translate sequentially by chunk or fan out chunks to subagents.

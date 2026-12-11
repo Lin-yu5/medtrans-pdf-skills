@@ -19,7 +19,7 @@ Although it works on general PDF documents as well, `medtrans-pdf` is tuned for 
 
 - **Phase 1 Native Text Layout Engine**: Two-pass layout planning to prevent overlaps, exact baseline preservation (`origin_y`), inline annotation protection (e.g., lecturer notes), automatic left/center/right alignment detection, proportional system CJK font support, and multi-line text fitting.
 - **Phase 2 Chart & Scan OCR** (Optional): Uses local `RapidOCR` to detect text inside embedded images, slides, or scanned pages, samples perimeter background/contrast colors, and overlays clean translated labels.
-- **Chunked Processing for Large PDFs**: Automatically splits long documents into `chunks/chunk_NNN.json` by page range so multi-dozen-page papers or slide decks never overflow the agent's context window.
+- **Chunked & Token-Optimized Processing**: Splits long documents into compact `chunks/chunk_NNN.json` maps (`--chunk-pages`), deduplicates repeated strings across pages, and pre-filters URLs/DOIs, already-target-language blocks (`--lang`), and `References` citation lists (unless `--include-references` is passed).
 - **Bilingual Comparison Exports**: Optionally exports a side-by-side 2-up bilingual PDF and a 3-column Word (`.docx`) comparison table for reviewing original medical terminology alongside translations.
 - **Domain Terminology References**: Ships with layout, academic, and clinical/OT medical translation rules (`references/`).
 

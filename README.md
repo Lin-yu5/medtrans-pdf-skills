@@ -1,29 +1,21 @@
 # MedTrans PDF Skill (`medtrans-pdf`)
 
-[English](README.md) | [繁體中文](README_zh.md)
+專為**醫學與醫療相關科系學生**設計的保留排版 PDF 翻譯 **AI Agent Skill**（同時也支援一般學術與日常 PDF）。  
+由正在與你對話的 AI Agent 直接負責翻譯，本地腳本只負責 **PDF 版面解析、RapidOCR 圖表辨識與精準排版寫回**——不再需要額外申請 API Key、架設 Web 伺服器或處理 429/404 錯誤。
 
-A layout-preserving PDF translation **AI Agent Skill** designed primarily for **medical and healthcare students** (while also supporting general academic and everyday PDFs).  
-Your active AI Agent performs the translation directly, while the local Python scripts handle **PDF layout analysis, optional RapidOCR chart/scan recognition, and precision typesetting**—no external LLM API keys, web servers, or 429/404 rate-limit headaches required.
+## 開發動機
 
----
+這個 Skill 的起心動念很單純：一開始是為了幫助我的女朋友在學習**職能治療（Occupational Therapy）**時，不用每次面對全英文的原文簡報、教科書與臨床文獻都讀得那麼吃力。
 
-## Motivation
+雖然一般的 PDF 文件也都能直接翻譯，但本工具特別針對醫學與復健領域常見的排版與術語做了優化，希望幫助醫學相關科系的學生更輕鬆地閱讀全英文教材，把精力專注在學習專業知識本身。
 
-This skill started with a simple goal: helping my girlfriend study **Occupational Therapy (OT)** without having to constantly wrestle with dense, all-English lecture slides, textbooks, and clinical papers.
+## 核心特色
 
-Although it works on general PDF documents as well, `medtrans-pdf` is tuned for medical, rehabilitation, and academic materials so students in healthcare fields can read English sources comfortably and focus their energy on learning clinical concepts rather than fighting language barriers.
-
----
-
-## Key Features
-
-- **Phase 1 Native Text Layout Engine**: Two-pass layout planning to prevent overlaps, exact baseline preservation (`origin_y`), inline annotation protection (e.g., lecturer notes), automatic left/center/right alignment detection, proportional system CJK font support, and multi-line text fitting.
-- **Phase 2 Chart & Scan OCR** (Optional): Uses local `RapidOCR` to detect text inside embedded images, slides, or scanned pages, samples perimeter background/contrast colors, and overlays clean translated labels.
-- **Chunked Processing for Large PDFs**: Automatically splits long documents into `chunks/chunk_NNN.json` by page range so multi-dozen-page papers or slide decks never overflow the agent's context window.
-- **Bilingual Comparison Exports**: Optionally exports a side-by-side 2-up bilingual PDF and a 3-column Word (`.docx`) comparison table for reviewing original medical terminology alongside translations.
-- **Domain Terminology References**: Ships with layout, academic, and clinical/OT medical translation rules (`references/`).
-
----
+- **Phase 1 原生文字層排版**：兩階段 Layout Pass 防重疊、保留原始基線與行內註記（如講義筆記）、自動偵測左／中／右對齊、動態字級縮放與多行防截斷。
+- **Phase 2 圖表掃描層 OCR**（選配）：透過本地 `RapidOCR` 辨識圖片／投影片／掃描頁文字，採樣周圍底色與高對比文字色後覆貼譯文。
+- **大檔分批機制**：依頁數自動切分 `chunks/chunk_NNN.json`，處理幾十頁以上的論文或講義也不會塞爆 Agent 上下文。
+- **雙語對照匯出**：支援輸出雙頁並排比對 PDF 與三欄式 Word（`.docx`）對照表，方便對照原文專有名詞。
+- **領域術語規則庫**：內建一般排版、學術論文與臨床醫學／職能治療翻譯規範（`references/`）。
 
 ## Installation
 

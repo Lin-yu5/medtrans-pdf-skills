@@ -22,6 +22,7 @@ if SCRIPTS_DIR not in sys.path:
 
 import engine
 from engine import (
+    _expansion_is_free,
     _extract_page_logical_blocks,
     _plan_textbox_placement,
     _resolve_font_spec,
@@ -33,6 +34,7 @@ from engine import (
     ocr_page_image_regions,
     render_translated_pdf,
 )
+from render import _normalize_id_map
 
 
 def test_unit_helpers():
@@ -556,7 +558,8 @@ def test_safety_floor_and_ocr_width_scaling_overflows():
         native_spans = [sp for sp in spans if "這是一段" in sp["text"]]
         ocr_spans = [sp for sp in spans if "超級無敵長" in sp["text"]]
         assert native_spans, "Overflowed native text must still be rendered"
-        assert min(sp["size"] for sp in native_spans) >= 12.0 * 0.65 - 0.1
+        assert min(sp["size"] for sp in native_spans) >= 4.5 - 0.1
+        assert max(sp["bbox"][3] for sp in native_spans) <= 107.5, f"Overflowed native text crossed safe_bottom: {native_spans}"
         assert ocr_spans, "Scaled OCR fallback text must still be rendered"
         assert ocr_spans[0]["size"] <= 5.0
 
@@ -677,6 +680,178 @@ def test_occupied_l_shape_carving_line_art_and_count_overlaps():
         assert b0_spans and all(sp["bbox"][2] <= 195.0 for sp in b0_spans), f"Carving failed: {b0_spans}"
 
 
+def test_l_shape_regression_title_not_crushed_and_upper_strip_fit():
+    """Regression: (a) 3-7pt vertical bbox overlap must not crush title/bullets; (b) compact L-shape fits on line 1."""
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "lreg_in.pdf")
+        out_pdf = os.path.join(tmp, "lreg_out.pdf")
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((76, 148), "OT for Neurodegenerative Disease", fontsize=26)
+        p.insert_text((135, 166), "Subtitle overlapping by 6.6pt", fontsize=14)
+        p.insert_text((68, 584), "Short-term focus on safety and medical", fontsize=12)
+        p.insert_text((68, 596), "stability", fontsize=12)
+        p.insert_text((162, 596), "ORANGE_NOTE", fontsize=9, color=(0.93, 0.49, 0.19))
+        doc.save(in_pdf)
+        doc.close()
+
+        manifest = {
+            "total_pages": 1,
+            "native_blocks": [
+                {
+                    "global_id": 0,
+                    "page_idx": 0,
+                    "bbox": [76.1, 121.2, 518.7, 156.6],
+                    "redact_rects": [[76.1, 121.2, 518.7, 156.6]],
+                    "is_single_line": True,
+                    "origin_y": 148.0,
+                    "font_size": 26.6,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_CENTER,
+                    "text": "OT for Neurodegenerative Disease",
+                },
+                {
+                    "global_id": 1,
+                    "page_idx": 0,
+                    "bbox": [135.0, 150.0, 460.0, 170.0],
+                    "redact_rects": [[135.0, 150.0, 460.0, 170.0]],
+                    "is_single_line": True,
+                    "origin_y": 166.0,
+                    "font_size": 14.0,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_CENTER,
+                    "text": "Subtitle overlapping by 6.6pt",
+                },
+                {
+                    "global_id": 2,
+                    "page_idx": 0,
+                    "bbox": [67.7, 571.7, 541.5, 598.6],
+                    "redact_rects": [[67.7, 571.7, 541.5, 586.0], [67.7, 586.0, 160.0, 598.6]],
+                    "is_single_line": False,
+                    "font_size": 12.4,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_LEFT,
+                    "text": "Short-term focus on safety and medical stability",
+                },
+            ],
+            "ocr_regions": [],
+            "preserved_rects": {"0": [[161.6, 586.1, 361.4, 597.7]]},
+        }
+        res = render_translated_pdf(
+            input_path=in_pdf,
+            output_path=out_pdf,
+            manifest=manifest,
+            native_translations={
+                0: "神經退化性疾病的職能治療",
+                1: "副標題內容",
+                2: "– 短期內著重有限的安全考量，並以醫療處置穩定症狀",
+            },
+            ocr_translations={},
+            target_lang_code="zh-TW",
+            font_style="heiti",
+        )
+        assert res["overflow_count"] == 0, f"Unexpected overflows: {res['overflows']}"
+        assert res["overlap_count"] == 0, f"Baseline 6.6pt title/subtitle overlap should be filtered: {res['overlaps']}"
+
+        d_out = pymupdf.open(out_pdf)
+        spans = [
+            sp
+            for b in d_out[0].get_text("dict")["blocks"] if b.get("type") == 0
+            for ln in b["lines"]
+            for sp in ln["spans"]
+        ]
+        d_out.close()
+        title_spans = [sp for sp in spans if "神經退化性疾病" in sp["text"]]
+        lshape_spans = [sp for sp in spans if "短期內著重" in sp["text"]]
+        assert len(title_spans) == 1 and title_spans[0]["size"] >= 24.0, f"Title was crushed: {title_spans}"
+        assert len(lshape_spans) == 1, f"Compact L-shape translation should fit on 1 line: {lshape_spans}"
+        assert lshape_spans[0]["bbox"][2] > 200.0, f"L-shape block was unnecessarily carved: {lshape_spans}"
+        assert lshape_spans[0]["bbox"][3] <= 587.0, f"L-shape line 1 intruded on lower-right note: {lshape_spans}"
+
+
+def test_expansion_is_free_tight_placed_rect_and_overflow_order():
+    """Regression: (c) _expansion_is_free blocks corner collision, (d) rc tightens placed_rect, (e) shrink before breaking safe_bottom."""
+    base = pymupdf.Rect(50, 100, 150, 120)
+    corner_box = pymupdf.Rect(50, 100, 174, 132)
+    corner_ob = pymupdf.Rect(155, 122, 180, 135)
+    assert not _expansion_is_free(base, corner_box, [corner_ob])
+    assert _expansion_is_free(base, pymupdf.Rect(50, 100, 150, 132), [corner_ob])
+
+    doc = pymupdf.open()
+    try:
+        p = doc.new_page(width=595, height=842)
+        # (c) Corner obstacle blocks boxes[2] (down+right) so placement stays left of corner_ob
+        plan_c = _plan_textbox_placement(
+            p, base, "Short line", "helv", 12.0, (0, 0, 0), pymupdf.TEXT_ALIGN_LEFT,
+            max_expand=12.0, safe_bottom=132.0, safe_right=174.0, occupied=[corner_ob],
+        )
+        assert plan_c["rect"].x1 <= 150.1 or plan_c["rect"].y1 <= 120.1
+
+        # (d) rc-tightened placed_rect returns unused vertical expansion space
+        tall_rect = pymupdf.Rect(50, 200, 250, 250)
+        plan_d = _plan_textbox_placement(
+            p, tall_rect, "Single line", "helv", 12.0, (0, 0, 0), pymupdf.TEXT_ALIGN_LEFT,
+        )
+        assert not plan_d["overflowed"]
+        assert plan_d["placed_rect"].y1 < tall_rect.y1 - 15.0, f"placed_rect was not tightened: {plan_d}"
+
+        # (e) Overflow shrinks down toward 4.5pt inside safe_bottom BEFORE expanding past safe_bottom
+        tight_rect = pymupdf.Rect(50, 300, 120, 320)
+        plan_e = _plan_textbox_placement(
+            p, tight_rect, "Word " * 14, "helv", 12.0, (0, 0, 0), pymupdf.TEXT_ALIGN_LEFT,
+            max_expand=12.0, safe_bottom=320.0, safe_right=120.0,
+        )
+        assert plan_e["overflowed"] is True
+        assert plan_e["rect"].y1 <= 320.1, f"Broke safe_bottom before shrinking to 4.5pt: {plan_e}"
+        assert 4.5 - 1e-6 <= plan_e["fontsize"] < 12.0 * 0.65
+    finally:
+        doc.close()
+
+
+def test_normalize_id_map_null_and_whitespace_pairs_filter():
+    """Regression: JSON null must not become literal 'None', and whitespace-only translations are excluded from pairs."""
+    assert _normalize_id_map({"0": None, "1": "ok"}) == {0: "", 1: "ok"}
+    assert _normalize_id_map([{"id": 2, "text": None}, {"id": 3, "text": "hi"}]) == {2: "", 3: "hi"}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "ws_in.pdf")
+        out_pdf = os.path.join(tmp, "ws_out.pdf")
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((50, 100), "Keep me", fontsize=12)
+        doc.save(in_pdf)
+        doc.close()
+
+        manifest = {
+            "total_pages": 1,
+            "native_blocks": [
+                {
+                    "global_id": 0,
+                    "page_idx": 0,
+                    "bbox": [50.0, 88.0, 140.0, 104.0],
+                    "redact_rects": [[50.0, 88.0, 140.0, 104.0]],
+                    "is_single_line": True,
+                    "font_size": 12.0,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_LEFT,
+                    "text": "Keep me",
+                }
+            ],
+            "ocr_regions": [],
+            "preserved_rects": {},
+        }
+        res = render_translated_pdf(
+            input_path=in_pdf,
+            output_path=out_pdf,
+            manifest=manifest,
+            native_translations={0: "   "},
+            ocr_translations={},
+        )
+        assert res["translated_blocks"] == 0
+        assert res["pairs"] == []
+
+
 def test_cli_round_trip():
     with tempfile.TemporaryDirectory() as tmp:
         in_pdf = os.path.join(tmp, "sample_in.pdf")
@@ -788,5 +963,8 @@ if __name__ == "__main__":
     test_safety_floor_and_ocr_width_scaling_overflows()
     test_plan_textbox_font_first_sub6pt_and_no_center_right_expand()
     test_occupied_l_shape_carving_line_art_and_count_overlaps()
+    test_l_shape_regression_title_not_crushed_and_upper_strip_fit()
+    test_expansion_is_free_tight_placed_rect_and_overflow_order()
+    test_normalize_id_map_null_and_whitespace_pairs_filter()
     test_cli_round_trip()
     print("All foliotrans-pdf skill tests passed!")

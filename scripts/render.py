@@ -28,14 +28,15 @@ def _normalize_id_map(raw_map) -> dict:
     if isinstance(raw_map, dict):
         for k, v in raw_map.items():
             try:
-                out[int(k)] = str(v)
+                out[int(k)] = "" if v is None else str(v)
             except (ValueError, TypeError):
                 continue
     elif isinstance(raw_map, list):
         for item in raw_map:
             if isinstance(item, dict) and "id" in item:
                 try:
-                    out[int(item["id"])] = str(item.get("text", ""))
+                    raw_t = item.get("text")
+                    out[int(item["id"])] = "" if raw_t is None else str(raw_t)
                 except (ValueError, TypeError):
                     continue
     return out

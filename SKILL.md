@@ -78,4 +78,5 @@ Optional flags:
 Confirm `render.py` exits with code `0` and check the printed summary:
 - `total_pages` matches the input PDF.
 - `translated_blocks` and `ocr_blocks_translated` are non-zero for non-empty documents.
+- `overflows` and `overlaps` are `0` (or near zero; inspect any listed `[overflow]` / `[overlap]` items if non-zero).
 - Open or spot-check `<output.pdf>` if the user asks for visual verification.

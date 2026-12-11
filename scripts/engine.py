@@ -28,6 +28,7 @@ FONT_STYLE_MAP = {
 }
 
 _OCR_ENGINE = None
+_TEXT_DICT_NO_IMAGES = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 
 def get_ocr_engine():
@@ -64,17 +65,15 @@ def analyze_pdf_pages(doc: pymupdf.Document) -> list:
     """Return per-page metadata with page_type in {'text', 'scan', 'mixed', 'empty'}."""
     pages_meta = []
     for idx, page in enumerate(doc):
-        td = page.get_text("dict")
+        td = page.get_text("dict", flags=_TEXT_DICT_NO_IMAGES)
         text_count = 0
-        img_count = 0
         for block in td.get("blocks", []):
             if block.get("type") == 0:
                 lines = block.get("lines", [])
                 raw = " ".join("".join(s.get("text", "") for s in ln.get("spans", [])) for ln in lines).strip()
                 if raw and is_translatable(raw):
                     text_count += 1
-            elif block.get("type") == 1:
-                img_count += 1
+        img_count = len(page.get_image_info())
 
         if text_count > 0 and img_count > 0:
             ptype = "mixed"
@@ -114,7 +113,7 @@ def ocr_page_image_regions(page: pymupdf.Page, min_confidence: float = 0.55) -> 
         print(f"RapidOCR warning on page {page.number + 1}: {exc}")
         return []
 
-    td = page.get_text("dict")
+    td = page.get_text("dict", flags=_TEXT_DICT_NO_IMAGES)
     existing_rects = [pymupdf.Rect(b["bbox"]) for b in td.get("blocks", []) if b.get("type") == 0]
 
     detected = []
@@ -365,7 +364,7 @@ def _split_line_into_runs(line: dict) -> list:
 
 def _extract_page_logical_blocks(page: pymupdf.Page, page_idx: int) -> tuple:
     """Split PyMuPDF blocks on bullet/indent/style/table boundaries and preserve inline annotations."""
-    text_dict = page.get_text("dict")
+    text_dict = page.get_text("dict", flags=_TEXT_DICT_NO_IMAGES)
     logical_blocks = []
     preserved_rects = []
 
@@ -426,7 +425,9 @@ def _extract_page_logical_blocks(page: pymupdf.Page, page_idx: int) -> tuple:
                 "font_size": float(grp[0]["font_size"]),
                 "lines": [{"bbox": r["bbox"], "spans": r["spans"]} for r in grp],
             }
-            logical_blocks.append({
+            first_span = grp[0]["spans"][0] if grp[0].get("spans") else {}
+            origin = first_span.get("origin")
+            block_entry = {
                 "page_idx": page_idx,
                 "bbox": union_bbox,
                 "redact_rects": redact_rects,
@@ -435,7 +436,10 @@ def _extract_page_logical_blocks(page: pymupdf.Page, page_idx: int) -> tuple:
                 "color": _extract_rgb_color(grp[0]["color"]),
                 "align": detect_block_alignment(synth_block, page.rect.width),
                 "text": raw_text,
-            })
+            }
+            if isinstance(origin, (list, tuple)) and len(origin) >= 2:
+                block_entry["origin_y"] = float(origin[1])
+            logical_blocks.append(block_entry)
 
     # Merge consecutive hanging-indent continuation blocks split across PyMuPDF blocks
     merged_blocks = []
@@ -618,43 +622,133 @@ def _sanitize_font_glyphs(text: str, font_obj) -> str:
     return text
 
 
-def _fit_textbox_with_headroom(
+def _plan_textbox_placement(
     page,
-    rect,
-    text,
-    fontname,
-    font_size,
-    color,
-    align,
-    max_expand=12.0,
-    safe_bottom=None,
-):
-    """Fit multi-line text inside rect by shrinking font, expanding downward modestly up to safe_bottom."""
-    cur_fs = font_size * 0.95
-    min_fs = max(font_size * 0.50, 5.0)
-    while cur_fs >= min_fs:
+    rect: pymupdf.Rect,
+    text: str,
+    fontname: str,
+    font_size: float,
+    color: tuple,
+    align: int,
+    max_expand: float = 12.0,
+    safe_bottom: float = None,
+    safe_right: float = None,
+) -> dict:
+    """Plan textbox placement font-size-first across progressively larger boxes."""
+    min_fs = min(font_size, max(font_size * 0.65, 6.0))
+    page_bottom = page.rect.height - 12.0
+
+    def _fits(box: pymupdf.Rect, fs_try: float) -> bool:
         shape = page.new_shape()
-        if shape.insert_textbox(
-            rect, text, fontsize=cur_fs, fontname=fontname, color=color, align=align, lineheight=1.08
-        ) >= 0:
-            shape.commit()
-            return
-        cur_fs -= 0.5
+        return (
+            shape.insert_textbox(
+                box, text, fontsize=fs_try, fontname=fontname, color=color, align=align, lineheight=1.08
+            )
+            >= 0
+        )
 
     exp_limit = rect.y1 + max_expand
     if safe_bottom is not None:
         exp_limit = min(exp_limit, max(rect.y1, safe_bottom))
-    exp_bottom = min(page.rect.height - 12.0, exp_limit)
-    exp_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x1, exp_bottom)
-    shape = page.new_shape()
-    if shape.insert_textbox(
-        exp_rect, text, fontsize=min_fs, fontname=fontname, color=color, align=align, lineheight=1.08
-    ) < 0:
-        shape = page.new_shape()
-        shape.insert_textbox(
-            exp_rect, text, fontsize=4.0, fontname=fontname, color=color, align=align, lineheight=1.08
+    exp_bottom = min(page_bottom, exp_limit)
+
+    boxes = [pymupdf.Rect(rect)]
+    if exp_bottom > rect.y1 + 0.5:
+        boxes.append(pymupdf.Rect(rect.x0, rect.y0, rect.x1, exp_bottom))
+    if safe_right is not None and safe_right > rect.x1 + 2.0 and align == pymupdf.TEXT_ALIGN_LEFT:
+        boxes.append(pymupdf.Rect(rect.x0, rect.y0, safe_right, exp_bottom))
+
+    # Font-size-first, small-to-large box preference
+    cur_fs = max(font_size * 0.95, min_fs)
+    while True:
+        for box in boxes:
+            if _fits(box, cur_fs):
+                return {
+                    "kind": "textbox",
+                    "rect": pymupdf.Rect(box),
+                    "text": text,
+                    "fontsize": cur_fs,
+                    "color": color,
+                    "align": align,
+                    "overflowed": False,
+                }
+        if cur_fs <= min_fs + 1e-6:
+            break
+        cur_fs = max(min_fs, cur_fs - 0.5)
+
+    # Overflow: compute real height in Pass 1 so placed_rects tracks exact bounds
+    big = pymupdf.Rect(boxes[-1])
+    while big.y1 < page_bottom and not _fits(big, min_fs):
+        big.y1 = min(big.y1 + 4.0, page_bottom)
+
+    use_fs = min_fs
+    if not _fits(big, use_fs):
+        try_fs = min_fs - 0.5
+        while try_fs >= 4.5 - 1e-6:
+            if _fits(big, try_fs):
+                use_fs = try_fs
+                break
+            try_fs -= 0.5
+        else:
+            use_fs = min(min_fs, 4.5)
+
+    return {
+        "kind": "textbox",
+        "rect": big,
+        "text": text,
+        "fontsize": use_fs,
+        "color": color,
+        "align": align,
+        "overflowed": True,
+    }
+
+
+def _commit_plan(page, p_item: dict, fontname: str):
+    """Commit a pre-planned text or textbox placement onto page."""
+    if p_item["kind"] == "text":
+        page.insert_text(
+            p_item["point"],
+            p_item["text"],
+            fontsize=p_item["fontsize"],
+            fontname=fontname,
+            color=p_item["color"],
         )
-    shape.commit()
+        return
+    sh = page.new_shape()
+    rc = sh.insert_textbox(
+        p_item["rect"],
+        p_item["text"],
+        fontsize=p_item["fontsize"],
+        fontname=fontname,
+        color=p_item["color"],
+        align=p_item["align"],
+        lineheight=1.08,
+    )
+    if rc >= 0:
+        sh.commit()
+    else:
+        print(f"Render warning: insert_textbox returned {rc} for rect={p_item['rect']}")
+        page.insert_text(
+            (p_item["rect"].x0, p_item["rect"].y0 + p_item["fontsize"]),
+            p_item["text"],
+            fontsize=p_item["fontsize"],
+            fontname=fontname,
+            color=p_item["color"],
+        )
+
+
+def count_overlaps(placed_rects: dict, tol: float = 1.0) -> list:
+    """Return pairwise overlapping (id_a, id_b, area) tuples from placed_rects exceeding tol."""
+    items = list(placed_rects.items())
+    found = []
+    for idx in range(len(items)):
+        id_a, ra = items[idx]
+        for jdx in range(idx + 1, len(items)):
+            id_b, rb = items[jdx]
+            inter = pymupdf.Rect(ra).intersect(rb)
+            if inter.is_valid and inter.width > tol and inter.height > tol:
+                found.append((id_a, id_b, round(inter.get_area(), 1)))
+    return found
 
 
 def render_translated_pdf(
@@ -685,6 +779,8 @@ def render_translated_pdf(
     preserved_rects_map = manifest.get("preserved_rects", {})
     total_blocks_translated = 0
     total_ocr_translated = 0
+    overflows = []
+    overlaps = []
     registered_font_pages = set()
 
     def _ensure_page_font(page_obj, page_index: int):
@@ -693,7 +789,7 @@ def render_translated_pdf(
             registered_font_pages.add(page_index)
 
     try:
-        # Phase 1: Native text layer redaction & re-insertion
+        # Phase 1: Native text layer layout planning -> redaction -> commit
         page_to_blocks = {}
         for b in native_blocks:
             page_to_blocks.setdefault(b["page_idx"], []).append(b)
@@ -704,80 +800,143 @@ def render_translated_pdf(
                 continue
             page = doc[p_idx]
 
-            non_redacted_rects = [pymupdf.Rect(r) for r in preserved_rects_map.get(str(p_idx), [])]
+            image_rects = []
+            for info in page.get_image_info():
+                ir = pymupdf.Rect(info["bbox"])
+                if ir.width < page.rect.width * 0.85 or ir.height < page.rect.height * 0.85:
+                    image_rects.append(ir)
+
+            preserved_rects = [pymupdf.Rect(r) for r in preserved_rects_map.get(str(p_idx), [])]
+            non_redacted_rects = list(preserved_rects)
             for b in page_blocks:
                 val = native_translations.get(b["global_id"])
                 if not val or not str(val).strip():
                     for r_box in b.get("redact_rects", [b["bbox"]]):
                         non_redacted_rects.append(pymupdf.Rect(r_box))
 
-            for b in page_blocks:
-                val = native_translations.get(b["global_id"])
-                if val and str(val).strip():
-                    for r_box in b.get("redact_rects", [b["bbox"]]):
-                        padded_rect = _clamp_redact_rect(pymupdf.Rect(r_box), page.rect, non_redacted_rects, pad=pad)
-                        page.add_redact_annot(padded_rect, fill=False)
-            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+            translated_blocks = sorted(
+                [
+                    b for b in page_blocks
+                    if native_translations.get(b["global_id"]) and str(native_translations.get(b["global_id"])).strip()
+                ],
+                key=lambda b: (b["bbox"][1], b["bbox"][0]),
+            )
 
-            translated_page_rects = [
-                (b["global_id"], pymupdf.Rect(b["bbox"]))
-                for b in page_blocks
-                if native_translations.get(b["global_id"]) and str(native_translations.get(b["global_id"])).strip()
-            ]
-
-            for b in page_blocks:
-                translated = native_translations.get(b["global_id"])
-                if not translated or not str(translated).strip():
-                    continue
+            # Pass 1: Virtual layout pass (no shape.commit)
+            if translated_blocks:
                 _ensure_page_font(page, p_idx)
-                translated = _sanitize_font_glyphs(str(translated), font_obj)
+            placed_rects = {b["global_id"]: pymupdf.Rect(b["bbox"]) for b in translated_blocks}
+            placements = []
+
+            for b in translated_blocks:
+                gid = b["global_id"]
+                translated = _sanitize_font_glyphs(str(native_translations[gid]), font_obj)
                 bbox = b["bbox"]
-                rect = pymupdf.Rect(bbox)
+                orig_rect = pymupdf.Rect(bbox)
+                write_rect = pymupdf.Rect(orig_rect)
                 fs = float(b["font_size"])
                 color = tuple(b["color"])
                 align = b.get("align", pymupdf.TEXT_ALIGN_LEFT)
-                max_w = max(bbox[2] - bbox[0], 20.0)
+
+                block_img_obstacles = [
+                    ir for ir in image_rects
+                    if not (
+                        ir.x0 - 1.0 <= orig_rect.x0
+                        and ir.y0 - 1.0 <= orig_rect.y0
+                        and ir.x1 + 1.0 >= orig_rect.x1
+                        and ir.y1 + 1.0 >= orig_rect.y1
+                    )
+                ]
+                occupied = non_redacted_rects + block_img_obstacles + [
+                    r for oid, r in placed_rects.items() if oid != gid
+                ]
+
+                # Carve write_rect.x1 away from any occupied obstacle inside/beside L-shaped blocks
+                for ob in occupied:
+                    if ob.y0 < write_rect.y1 - 6.0 and ob.y1 > write_rect.y0 and ob.x0 > write_rect.x0 + 30.0 and ob.x0 < write_rect.x1:
+                        write_rect.x1 = max(write_rect.x0 + 20.0, ob.x0 - 2.0)
 
                 safe_bottom = page.rect.height - 12.0
-                for nr in non_redacted_rects:
-                    if nr.x0 < rect.x1 and nr.x1 > rect.x0 and nr.y0 >= rect.y1 - 6.0 and nr.y0 > rect.y0 + 4.0:
-                        safe_bottom = min(safe_bottom, nr.y0 - 1.0)
-                for ob_id, ob_rect in translated_page_rects:
-                    if ob_id == b["global_id"]:
-                        continue
-                    if ob_rect.x0 < rect.x1 and ob_rect.x1 > rect.x0 and ob_rect.y0 >= rect.y1 - 6.0 and ob_rect.y0 > rect.y0 + 4.0:
-                        safe_bottom = min(safe_bottom, ob_rect.y0 - 1.0)
+                safe_right = min(page.rect.width - 12.0, write_rect.x1 + 24.0)
+                for ob in occupied:
+                    if ob.x0 < write_rect.x1 and ob.x1 > write_rect.x0 and ob.y0 >= write_rect.y1 - 6.0 and ob.y0 > write_rect.y0 + 4.0:
+                        safe_bottom = min(safe_bottom, ob.y0 - 1.0)
+                    if ob.y0 < write_rect.y1 and ob.y1 > write_rect.y0 and ob.x0 >= write_rect.x1 - 2.0 and ob.x0 > write_rect.x0 + 4.0:
+                        safe_right = min(safe_right, ob.x0 - 2.0)
 
+                placed = False
                 if b.get("is_single_line", False):
+                    max_w = max(write_rect.x1 - write_rect.x0, 20.0)
                     text_w = _measure_text_length(translated, fontname, fs, font_obj=font_obj)
+                    min_single_fs = min(fs, max(fs * 0.65, 6.0))
                     if text_w <= max_w:
                         use_fs, use_w = fs, text_w
                     else:
                         use_fs = fs * (max_w / text_w) * 0.96
                         use_w = (
                             _measure_text_length(translated, fontname, use_fs, font_obj=font_obj)
-                            if use_fs >= max(fs * 0.65, 6.0)
+                            if use_fs >= min_single_fs
                             else None
                         )
 
                     if use_w is not None:
                         if align == pymupdf.TEXT_ALIGN_CENTER:
-                            insert_x = max(bbox[0], (bbox[0] + bbox[2] - use_w) / 2.0)
+                            insert_x = max(write_rect.x0, (write_rect.x0 + write_rect.x1 - use_w) / 2.0)
                         elif align == pymupdf.TEXT_ALIGN_RIGHT:
-                            insert_x = max(bbox[0], bbox[2] - use_w)
+                            insert_x = max(write_rect.x0, write_rect.x1 - use_w)
                         else:
-                            insert_x = bbox[0]
-                        baseline_y = bbox[3] - max(1.5, fs * 0.18)
-                        page.insert_text((insert_x, baseline_y), translated, fontsize=use_fs, fontname=fontname, color=color)
-                    else:
-                        _fit_textbox_with_headroom(
-                            page, rect, translated, fontname, fs, color, align, max_expand=12.0, safe_bottom=safe_bottom
+                            insert_x = write_rect.x0
+                        baseline_y = b.get("origin_y")
+                        if baseline_y is None:
+                            baseline_y = bbox[3] - max(1.5, fs * 0.18)
+                        placements.append({
+                            "kind": "text",
+                            "point": (insert_x, baseline_y),
+                            "text": translated,
+                            "fontsize": use_fs,
+                            "color": color,
+                        })
+                        placed_rects[gid] = pymupdf.Rect(
+                            insert_x,
+                            min(write_rect.y0, baseline_y - use_fs),
+                            insert_x + use_w,
+                            max(write_rect.y1, baseline_y + use_fs * 0.25),
                         )
-                else:
-                    _fit_textbox_with_headroom(
-                        page, rect, translated, fontname, fs, color, align, max_expand=12.0, safe_bottom=safe_bottom
-                    )
+                        placed = True
 
+                if not placed:
+                    plan = _plan_textbox_placement(
+                        page, write_rect, translated, fontname, fs, color, align,
+                        max_expand=12.0, safe_bottom=safe_bottom, safe_right=safe_right,
+                    )
+                    placements.append(plan)
+                    placed_rects[gid] = plan["rect"]
+                    if plan.get("overflowed"):
+                        overflows.append({
+                            "page": p_idx + 1,
+                            "id": gid,
+                            "type": "native",
+                            "text": translated[:40],
+                        })
+
+            for id_a, id_b, area in count_overlaps(placed_rects, tol=1.0):
+                overlaps.append({"page": p_idx + 1, "a": id_a, "b": id_b, "area": area})
+
+            # Pass 2: Apply redactions once, re-register font if needed, then commit placements
+            for b in translated_blocks:
+                for r_box in b.get("redact_rects", [b["bbox"]]):
+                    padded_rect = _clamp_redact_rect(pymupdf.Rect(r_box), page.rect, non_redacted_rects, pad=pad)
+                    page.add_redact_annot(padded_rect, fill=False)
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            )
+            registered_font_pages.discard(p_idx)
+
+            if placements:
+                _ensure_page_font(page, p_idx)
+            for p_item in placements:
+                _commit_plan(page, p_item, fontname)
                 total_blocks_translated += 1
 
         # Phase 2: OCR image-region overlays
@@ -824,6 +983,17 @@ def render_translated_pdf(
                         break
                 if not placed:
                     fallback_fs = max(min(rect.height * 0.75, fs, 12.0), 4.5)
+                    text_w = _measure_text_length(trans_text, fontname, fallback_fs, font_obj=font_obj)
+                    if text_w > rect.width and rect.width > 4.0:
+                        fallback_fs = max(fallback_fs * (rect.width / text_w) * 0.96, 4.5)
+                        text_w = _measure_text_length(trans_text, fontname, fallback_fs, font_obj=font_obj)
+                    if text_w > rect.width * 1.15:
+                        overflows.append({
+                            "page": p_idx + 1,
+                            "id": reg["global_id"],
+                            "type": "ocr",
+                            "text": trans_text[:40],
+                        })
                     page.insert_text((rect.x0, rect.y1 - 1.5), trans_text, fontsize=fallback_fs, fontname=fontname, color=text_col)
                 total_ocr_translated += 1
 
@@ -853,6 +1023,10 @@ def render_translated_pdf(
             "translated_blocks": total_blocks_translated,
             "ocr_blocks_translated": total_ocr_translated,
             "total_translated": total_blocks_translated + total_ocr_translated,
+            "overflows": overflows,
+            "overflow_count": len(overflows),
+            "overlaps": overlaps,
+            "overlap_count": len(overlaps),
             "pairs": pairs,
             "output_path": output_path,
         }

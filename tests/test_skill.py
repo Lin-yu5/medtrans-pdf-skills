@@ -23,9 +23,11 @@ if SCRIPTS_DIR not in sys.path:
 import engine
 from engine import (
     _extract_page_logical_blocks,
+    _plan_textbox_placement,
     _resolve_font_spec,
     _resolve_fontname,
     clean_ocr_text,
+    count_overlaps,
     detect_block_alignment,
     is_translatable,
     ocr_page_image_regions,
@@ -194,7 +196,7 @@ def test_block_splitting_bullets_tables_and_orange_annotations():
     class FakePage:
         rect = pymupdf.Rect(0, 0, 595, 842)
 
-        def get_text(self, _mode):
+        def get_text(self, *_args, **_kwargs):
             return fake_dict
 
     blocks, preserved = _extract_page_logical_blocks(FakePage(), 0)
@@ -247,7 +249,7 @@ def test_cross_block_hanging_indent_merge_and_hyphen_join():
     class FakePage:
         rect = pymupdf.Rect(0, 0, 595, 842)
 
-        def get_text(self, _mode):
+        def get_text(self, *_args, **_kwargs):
             return fake_dict
 
     blocks, preserved = _extract_page_logical_blocks(FakePage(), 0)
@@ -375,6 +377,306 @@ def test_render_preserves_inline_orange_and_renders_tiny_ocr():
         assert "正常神經" in txt, f"Tiny OCR label was dropped! txt={txt!r}"
 
 
+def test_origin_y_extraction_and_single_line_baseline():
+    """Verify _extract_page_logical_blocks captures origin_y and render uses it for single-line text."""
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "orig_in.pdf")
+        out_pdf = os.path.join(tmp, "orig_out.pdf")
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((80, 150), "Original Baseline Text", fontsize=14)
+        doc.save(in_pdf)
+        doc.close()
+
+        d_in = pymupdf.open(in_pdf)
+        blocks, _ = _extract_page_logical_blocks(d_in[0], 0)
+        d_in.close()
+        assert len(blocks) == 1
+        assert "origin_y" in blocks[0]
+        assert abs(blocks[0]["origin_y"] - 150.0) < 0.5
+        blocks[0]["global_id"] = 0
+
+        manifest = {"total_pages": 1, "native_blocks": blocks, "ocr_regions": [], "preserved_rects": {}}
+        render_translated_pdf(
+            input_path=in_pdf,
+            output_path=out_pdf,
+            manifest=manifest,
+            native_translations={0: "原始基線文字"},
+            ocr_translations={},
+            target_lang_code="zh-TW",
+            font_style="heiti",
+        )
+        d_out = pymupdf.open(out_pdf)
+        spans = [
+            sp
+            for b in d_out[0].get_text("dict")["blocks"] if b.get("type") == 0
+            for ln in b["lines"]
+            for sp in ln["spans"]
+            if "原始基線文字" in sp["text"]
+        ]
+        d_out.close()
+        assert len(spans) == 1
+        assert abs(spans[0]["origin"][1] - blocks[0]["origin_y"]) < 0.5
+
+
+def test_layout_pass_cascade_and_l_shape_preserved_clamping():
+    """Verify Layout Pass updates placed_rects across stacked blocks and clamps L-shaped preserved notes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "lshape_in.pdf")
+        out_pdf = os.path.join(tmp, "lshape_out.pdf")
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((50, 112), "First line of merged bullet", fontsize=12)
+        p.insert_text((50, 126), "second line", fontsize=12)
+        p.insert_text((195, 126), "ORANGE_L_NOTE", fontsize=9, color=(0.93, 0.49, 0.19))
+        p.insert_text((50, 146), "Next bullet item", fontsize=12)
+        doc.save(in_pdf)
+        doc.close()
+
+        manifest = {
+            "total_pages": 1,
+            "native_blocks": [
+                {
+                    "global_id": 0,
+                    "page_idx": 0,
+                    "bbox": [50.0, 100.0, 320.0, 130.0],
+                    "redact_rects": [[50.0, 100.0, 320.0, 115.0], [50.0, 115.0, 190.0, 130.0]],
+                    "is_single_line": False,
+                    "font_size": 12.0,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_LEFT,
+                    "text": "First line of merged bullet second line",
+                },
+                {
+                    "global_id": 1,
+                    "page_idx": 0,
+                    "bbox": [50.0, 134.0, 260.0, 150.0],
+                    "redact_rects": [[50.0, 134.0, 260.0, 150.0]],
+                    "is_single_line": True,
+                    "origin_y": 146.0,
+                    "font_size": 12.0,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_LEFT,
+                    "text": "Next bullet item",
+                },
+            ],
+            "ocr_regions": [],
+            "preserved_rects": {"0": [[195.0, 116.0, 310.0, 129.0]]},
+        }
+        render_translated_pdf(
+            input_path=in_pdf,
+            output_path=out_pdf,
+            manifest=manifest,
+            native_translations={
+                0: "這是一段較長的合併條列翻譯文字需要自動換行並避開右側橘色註解",
+                1: "下一項條列內容",
+            },
+            ocr_translations={},
+            target_lang_code="zh-TW",
+            font_style="heiti",
+        )
+        d_out = pymupdf.open(out_pdf)
+        txt = d_out[0].get_text()
+        b0_spans = [
+            sp
+            for b in d_out[0].get_text("dict")["blocks"] if b.get("type") == 0
+            for ln in b["lines"]
+            for sp in ln["spans"]
+            if "這是一段" in sp["text"] or "避開右側" in sp["text"]
+        ]
+        d_out.close()
+        assert "ORANGE_L_NOTE" in txt
+        assert "下一項條列內容" in txt
+        assert b0_spans, "Expected block 0 text to render"
+        for sp in b0_spans:
+            assert sp["bbox"][2] <= 195.0, f"Block 0 intruded into L-shaped preserved rect: {sp}"
+
+
+def test_safety_floor_and_ocr_width_scaling_overflows():
+    """Verify native safety floor (>= 0.65*fs, no 4pt), OCR width scaling, and overflow reporting."""
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "ov_in.pdf")
+        out_pdf = os.path.join(tmp, "ov_out.pdf")
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((50, 100), "Short box", fontsize=12)
+        p.insert_text((50, 130), "Stopper below", fontsize=12)
+        doc.save(in_pdf)
+        doc.close()
+
+        manifest = {
+            "total_pages": 1,
+            "native_blocks": [
+                {
+                    "global_id": 0,
+                    "page_idx": 0,
+                    "bbox": [50.0, 88.0, 110.0, 106.0],
+                    "redact_rects": [[50.0, 88.0, 110.0, 106.0]],
+                    "is_single_line": False,
+                    "font_size": 12.0,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_LEFT,
+                    "text": "Short box",
+                }
+            ],
+            "ocr_regions": [
+                {
+                    "global_id": 0,
+                    "page_idx": 0,
+                    "bbox": [50.0, 200.0, 80.0, 207.0],
+                    "text": "Tiny",
+                }
+            ],
+            "preserved_rects": {"0": [[50.0, 107.0, 150.0, 125.0]]},
+        }
+        res = render_translated_pdf(
+            input_path=in_pdf,
+            output_path=out_pdf,
+            manifest=manifest,
+            native_translations={0: "這是一段必定會超出狹窄方框且受限於安全底線的非常長繁體中文文字內容"},
+            ocr_translations={0: "超級無敵長的圖表標籤文字內容"},
+            target_lang_code="zh-TW",
+            font_style="heiti",
+        )
+        assert res["overflow_count"] == 2, f"Expected 2 overflows (native + ocr), got: {res['overflows']}"
+        ov_types = {ov["type"] for ov in res["overflows"]}
+        assert ov_types == {"native", "ocr"}
+
+        d_out = pymupdf.open(out_pdf)
+        spans = [
+            sp
+            for b in d_out[0].get_text("dict")["blocks"] if b.get("type") == 0
+            for ln in b["lines"]
+            for sp in ln["spans"]
+        ]
+        d_out.close()
+        native_spans = [sp for sp in spans if "這是一段" in sp["text"]]
+        ocr_spans = [sp for sp in spans if "超級無敵長" in sp["text"]]
+        assert native_spans, "Overflowed native text must still be rendered"
+        assert min(sp["size"] for sp in native_spans) >= 12.0 * 0.65 - 0.1
+        assert ocr_spans, "Scaled OCR fallback text must still be rendered"
+        assert ocr_spans[0]["size"] <= 5.0
+
+
+def test_plan_textbox_font_first_sub6pt_and_no_center_right_expand():
+    """Verify font-first box order, sub-6pt min_fs not enlarged, and non-LEFT not expanding right."""
+    doc = pymupdf.open()
+    try:
+        p = doc.new_page(width=595, height=842)
+        # 1) Font-first: 1 line box (w=60, h=15) cannot fit 2 lines at 11.4pt, but expanded box (h=27) CAN at 11.4pt
+        rect = pymupdf.Rect(50, 100, 110, 115)
+        plan = _plan_textbox_placement(
+            p, rect, "ABCDEF GHIJKL", "helv", 12.0, (0, 0, 0), pymupdf.TEXT_ALIGN_LEFT,
+            max_expand=12.0, safe_bottom=135.0, safe_right=110.0,
+        )
+        assert not plan["overflowed"]
+        assert plan["rect"].y1 > rect.y1 + 0.5, "Should expand downward at larger font before shrinking"
+        assert plan["fontsize"] >= 10.5
+
+        # 2) Sub-6pt font must NEVER be enlarged above original font_size
+        tiny_plan = _plan_textbox_placement(
+            p, pymupdf.Rect(50, 200, 150, 212), "Tiny text", "helv", 5.0, (0, 0, 0), pymupdf.TEXT_ALIGN_LEFT,
+        )
+        assert tiny_plan["fontsize"] <= 5.0, f"Sub-6pt font was enlarged: {tiny_plan}"
+
+        # 3) Non-LEFT alignment must NEVER expand rightward into safe_right
+        center_plan = _plan_textbox_placement(
+            p, pymupdf.Rect(100, 300, 160, 314), "ABCDEF GHIJKL MNOPQR STUV", "helv", 12.0,
+            (0, 0, 0), pymupdf.TEXT_ALIGN_CENTER, max_expand=12.0, safe_bottom=330.0, safe_right=184.0,
+        )
+        assert center_plan["rect"].x1 <= 160.1, f"Centered box expanded right: {center_plan['rect']}"
+    finally:
+        doc.close()
+
+
+def test_occupied_l_shape_carving_line_art_and_count_overlaps():
+    """Verify L-shape carving against non-preserved occupied blocks, line-art safety, and count_overlaps."""
+    # count_overlaps unit check
+    ov = count_overlaps(
+        {
+            0: pymupdf.Rect(10, 10, 100, 50),
+            1: pymupdf.Rect(90, 40, 150, 80),
+            2: pymupdf.Rect(100.5, 10, 150, 30),  # 0.5pt overlap <= tol=1.0 -> ignored
+        },
+        tol=1.0,
+    )
+    assert len(ov) == 1 and ov[0][:2] == (0, 1) and ov[0][2] == 100.0, f"Unexpected overlaps: {ov}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        in_pdf = os.path.join(tmp, "carve_in.pdf")
+        out_pdf = os.path.join(tmp, "carve_out.pdf")
+
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.draw_line((45, 132), (320, 132), color=(0.93, 0.49, 0.19), width=1.5)
+        p.insert_text((50, 112), "First line of block", fontsize=12)
+        p.insert_text((50, 126), "second line", fontsize=12)
+        p.insert_text((195, 126), "KEEP_EMPTY_BLOCK", fontsize=10)
+        doc.save(in_pdf)
+        doc.close()
+
+        manifest = {
+            "total_pages": 1,
+            "native_blocks": [
+                {
+                    "global_id": 0,
+                    "page_idx": 0,
+                    "bbox": [50.0, 100.0, 320.0, 130.0],
+                    "redact_rects": [[50.0, 100.0, 320.0, 115.0], [50.0, 115.0, 190.0, 130.0]],
+                    "is_single_line": False,
+                    "font_size": 12.0,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_LEFT,
+                    "text": "First line of block second line",
+                },
+                {
+                    "global_id": 1,
+                    "page_idx": 0,
+                    "bbox": [195.0, 116.0, 315.0, 129.0],
+                    "redact_rects": [[195.0, 116.0, 315.0, 129.0]],
+                    "is_single_line": True,
+                    "font_size": 10.0,
+                    "color": [0.0, 0.0, 0.0],
+                    "align": pymupdf.TEXT_ALIGN_LEFT,
+                    "text": "KEEP_EMPTY_BLOCK",
+                },
+            ],
+            "ocr_regions": [],
+            "preserved_rects": {},
+        }
+        res = render_translated_pdf(
+            input_path=in_pdf,
+            output_path=out_pdf,
+            manifest=manifest,
+            native_translations={
+                0: "這是一段必須在左側折行且不能覆蓋右側保留區塊的測試翻譯文字",
+                1: "",
+            },
+            ocr_translations={},
+            target_lang_code="zh-TW",
+            font_style="heiti",
+        )
+        assert res["overlap_count"] == 0, f"Unexpected overlaps: {res['overlaps']}"
+        d_out = pymupdf.open(out_pdf)
+        p0 = d_out[0]
+        txt = p0.get_text()
+        drawings = p0.get_drawings()
+        b0_spans = [
+            sp
+            for b in p0.get_text("dict")["blocks"] if b.get("type") == 0
+            for ln in b["lines"]
+            for sp in ln["spans"]
+            if "這是一段" in sp["text"] or "測試翻譯" in sp["text"]
+        ]
+        d_out.close()
+        assert "KEEP_EMPTY_BLOCK" in txt
+        assert len(drawings) >= 1, "Vector line art should be preserved by PDF_REDACT_LINE_ART_NONE"
+        assert b0_spans and all(sp["bbox"][2] <= 195.0 for sp in b0_spans), f"Carving failed: {b0_spans}"
+
+
 def test_cli_round_trip():
     with tempfile.TemporaryDirectory() as tmp:
         in_pdf = os.path.join(tmp, "sample_in.pdf")
@@ -481,5 +783,10 @@ if __name__ == "__main__":
     test_cross_block_hanging_indent_merge_and_hyphen_join()
     test_safe_bottom_and_glyph_fallback()
     test_render_preserves_inline_orange_and_renders_tiny_ocr()
+    test_origin_y_extraction_and_single_line_baseline()
+    test_layout_pass_cascade_and_l_shape_preserved_clamping()
+    test_safety_floor_and_ocr_width_scaling_overflows()
+    test_plan_textbox_font_first_sub6pt_and_no_center_right_expand()
+    test_occupied_l_shape_carving_line_art_and_count_overlaps()
     test_cli_round_trip()
     print("All foliotrans-pdf skill tests passed!")

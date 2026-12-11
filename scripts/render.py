@@ -99,8 +99,14 @@ def main():
     print(
         f"Rendered {result['total_pages']} pages | "
         f"native translated: {result['translated_blocks']} | "
-        f"OCR translated: {result['ocr_blocks_translated']} -> {result['output_path']}"
+        f"OCR translated: {result['ocr_blocks_translated']} | "
+        f"overflows: {result['overflow_count']} | "
+        f"overlaps: {result['overlap_count']} -> {result['output_path']}"
     )
+    for ov in result.get("overflows", [])[:5]:
+        print(f"  [overflow] p{ov['page']} {ov['type']}#{ov['id']}: {ov['text']}")
+    for ol in result.get("overlaps", [])[:5]:
+        print(f"  [overlap] p{ol['page']} #{ol['a']} vs #{ol['b']} (area={ol['area']})")
 
     if args.bilingual:
         bi_path = export_bilingual_pdf(args.input_pdf, args.output_pdf, args.bilingual)

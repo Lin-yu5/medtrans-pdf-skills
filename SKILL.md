@@ -1,14 +1,15 @@
 ---
-name: foliotrans-pdf
+name: medtrans-pdf
 description: >-
-  Translate PDF documents while preserving layout, alignment, fonts, colors, and
-  embedded images or scanned charts (via RapidOCR), with optional bilingual
-  side-by-side PDF and DOCX comparison exports. Use when the user asks to
-  translate a PDF (especially academic papers, medical/clinical literature,
-  slides, or scanned/mixed PDFs) without requiring external LLM API keys.
+  Medical and academic PDF translator that preserves layout, alignment, fonts,
+  colors, and embedded images or scanned charts (via RapidOCR), with optional
+  bilingual side-by-side PDF and DOCX comparison exports. Designed primarily to
+  help medical, occupational therapy, and healthcare students read English
+  lecture slides, textbooks, and clinical literature, while also supporting
+  general PDFs without requiring external LLM API keys.
 ---
 
-# FolioTrans PDF (`foliotrans-pdf`)
+# MedTrans PDF (`medtrans-pdf`)
 
 Layout-preserving, two-phase PDF translation powered by PyMuPDF and optional RapidOCR.
 You (the AI agent) perform the translation directly—no external API keys, rate limits, or web servers are needed.

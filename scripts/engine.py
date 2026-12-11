@@ -1282,7 +1282,7 @@ def export_docx_comparison(title: str, pairs: list, output_path: str) -> str:
     <w:p><w:pPr><w:jc w:val="center"/></w:pPr>
       <w:r><w:rPr><w:b/><w:sz w:val="36"/><w:color w:val="1E3A8A"/></w:rPr><w:t>{escape(title)}</w:t></w:r></w:p>
     <w:p><w:pPr><w:jc w:val="center"/></w:pPr>
-      <w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="20"/></w:rPr><w:t>FolioTrans PDF - Bilingual Comparison Export</w:t></w:r></w:p>
+      <w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="20"/></w:rPr><w:t>MedTrans PDF - Bilingual Comparison Export</w:t></w:r></w:p>
     <w:p><w:r><w:t></w:t></w:r></w:p>
     <w:tbl>
       <w:tblPr><w:tblW w:w="10000" w:type="dxa"/>

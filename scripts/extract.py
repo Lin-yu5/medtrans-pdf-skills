@@ -46,9 +46,9 @@ def build_chunks(manifest: dict, chunk_pages: int) -> list:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract PDF text & OCR regions for FolioTrans skill")
+    parser = argparse.ArgumentParser(description="Extract PDF text & OCR regions for MedTrans PDF skill")
     parser.add_argument("input_pdf", help="Path to input PDF")
-    parser.add_argument("--out-dir", default="foliotrans_work", help="Output directory for manifest and chunks")
+    parser.add_argument("--out-dir", default="medtrans_work", help="Output directory for manifest and chunks")
     parser.add_argument("--chunk-pages", type=int, default=15, help="Max pages per translation chunk (default: 15)")
     parser.add_argument("--no-ocr", action="store_true", help="Skip Phase 2 RapidOCR image/scan recognition")
     parser.add_argument("--min-confidence", type=float, default=0.55, help="Minimum RapidOCR confidence (default: 0.55)")

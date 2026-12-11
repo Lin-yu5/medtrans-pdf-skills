@@ -1,6 +1,6 @@
 # Layout-Preserving PDF Translation Rules
 
-You are translating extracted PDF text blocks for an automated layout-preserving rendering pipeline (`foliotrans-pdf`).
+You are translating extracted PDF text blocks for an automated layout-preserving rendering pipeline (`medtrans-pdf`).
 Produce fluent, technically accurate translations that fit cleanly inside the original PDF bounding boxes.
 
 ## 1. Output Purity & ID Integrity

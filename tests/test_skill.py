@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-end self-test for the foliotrans-pdf skill (no LLM API required).
+End-to-end self-test for the medtrans-pdf skill (no LLM API required).
 Tests extract.py -> chunked translation -> render.py -> bilingual PDF & DOCX.
 """
 
@@ -967,4 +967,4 @@ if __name__ == "__main__":
     test_expansion_is_free_tight_placed_rect_and_overflow_order()
     test_normalize_id_map_null_and_whitespace_pairs_filter()
     test_cli_round_trip()
-    print("All foliotrans-pdf skill tests passed!")
+    print("All medtrans-pdf skill tests passed!")

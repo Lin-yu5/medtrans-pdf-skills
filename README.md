@@ -9,9 +9,9 @@ Your active AI Agent performs the translation directly, while the local Python s
 
 ## Motivation
 
-This skill started with a simple goal: helping my girlfriend study **Occupational Therapy (OT)** without having to constantly wrestle with dense, all-English lecture slides, textbooks, and clinical papers.
+Medical, rehabilitation, and allied-health students—such as those in **Occupational Therapy (OT)**—regularly rely on dense, English-language lecture slides, textbooks, and clinical literature that combine multi-column layouts, embedded figures, and domain-specific terminology. Existing PDF translation tools often break page formatting, omit text inside charts and scanned slides, or depend on paid external APIs that introduce cost and data-privacy concerns.
 
-Although it works on general PDF documents as well, `medtrans-pdf` is tuned for medical, rehabilitation, and academic materials so students in healthcare fields can read English sources comfortably and focus their energy on learning clinical concepts rather than fighting language barriers.
+`medtrans-pdf` addresses these challenges by decoupling **local document layout analysis and offline OCR** from **AI Agent translation**, preserving original typesetting and bilingual terminology traceability so learners and researchers can focus directly on clinical and academic concepts.
 
 ---
 
